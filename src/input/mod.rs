@@ -539,13 +539,23 @@ impl State {
                                 _ => {}
                             }
 
-                            // pointer may move to another surface within the input region or constraint region,
-                            // in that case, we allow this move, which leaves original surface, changes the focus target,
-                            // and leads to deactivating constraint.
-                            // This is helpful when user moves the pointer to an OSD above the window.
-                            let new_under = State::surface_under(pos, &output, shell)
+                            // An axis-only fallback can be on a different output from
+                            // the rejected diagonal move. Hit-test the actual candidate.
+                            let Some(candidate_output) = shell.outputs().find(|out| {
+                                out.geometry().to_f64().contains(pos)
+                            }) else {
+                                return (false, None);
+                            };
+                            let new_under = State::surface_under(pos, candidate_output, shell)
                                 .map(|(target, pos)| (target, pos.as_logical()));
 
+                            // Leaving a confined XWayland surface drops its constraint.
+                            if matches!(surface, PointerFocusTarget::X11Surface { .. })
+                                && new_under.as_ref().and_then(|(target, _)| target.wl_surface())
+                                    != surface.wl_surface()
+                            {
+                                return (false, None);
+                            }
                             (true, new_under)
                         };
 
@@ -576,7 +586,19 @@ impl State {
                         State::surface_under(position, &output, &shell)
                             .map(|(target, pos)| (target, pos.as_logical()))
                     };
+                    let output = if pointer_confined {
+                        shell.outputs()
+                            .find(|out| out.geometry().to_f64().contains(position))
+                            .cloned()
+                            .unwrap_or(current_output.clone())
+                    } else {
+                        output
+                    };
                     drop(shell);
+                    if pointer_confined && new_under.is_none() {
+                        ptr.frame(self);
+                        return;
+                    }
 
                     if ptr.is_grabbed() {
                         if seat
@@ -682,11 +704,6 @@ impl State {
                                 }
                             }
                         }
-                    }
-
-                    if pointer_confined && new_under.is_none() {
-                        ptr.frame(self);
-                        return;
                     }
 
                     let serial = SERIAL_COUNTER.next_serial();
