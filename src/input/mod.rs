@@ -541,9 +541,10 @@ impl State {
 
                             // An axis-only fallback can be on a different output from
                             // the rejected diagonal move. Hit-test the actual candidate.
-                            let Some(candidate_output) = shell.outputs().find(|out| {
-                                out.geometry().to_f64().contains(pos)
-                            }) else {
+                            let Some(candidate_output) = shell
+                                .outputs()
+                                .find(|out| out.geometry().to_f64().contains(pos))
+                            else {
                                 return (false, None);
                             };
                             let new_under = State::surface_under(pos, candidate_output, shell)
@@ -551,7 +552,9 @@ impl State {
 
                             // Leaving a confined XWayland surface drops its constraint.
                             if matches!(surface, PointerFocusTarget::X11Surface { .. })
-                                && new_under.as_ref().and_then(|(target, _)| target.wl_surface())
+                                && new_under
+                                    .as_ref()
+                                    .and_then(|(target, _)| target.wl_surface())
                                     != surface.wl_surface()
                             {
                                 return (false, None);
@@ -587,7 +590,8 @@ impl State {
                             .map(|(target, pos)| (target, pos.as_logical()))
                     };
                     let output = if pointer_confined {
-                        shell.outputs()
+                        shell
+                            .outputs()
                             .find(|out| out.geometry().to_f64().contains(position))
                             .cloned()
                             .unwrap_or(current_output.clone())
@@ -822,6 +826,9 @@ impl State {
                         .map(|(target, pos)| (target, pos.as_logical()));
 
                     let ptr = seat.get_pointer().unwrap();
+                    if !Self::allows_absolute_motion(&ptr, under.as_ref(), position.as_logical()) {
+                        return;
+                    }
                     ptr.motion(
                         self,
                         under,
@@ -1098,9 +1105,13 @@ impl State {
 
                 let ptr = seat.get_pointer().unwrap();
 
-                // TODO: re-evaluate spec compliance for focus, motion, and relative_motion handling
-                // To avoid accidentally changing input mode when clicking an X11 window
-                if ptr.is_grabbed() && event.state() == ButtonState::Released {
+                // Move grabs clear client focus. Refresh Smithay's pending focus
+                // before restoration, but never send a synthetic delta to a
+                // focused client during an ordinary click grab.
+                if event.state() == ButtonState::Released
+                    && ptr.is_grabbed()
+                    && ptr.current_focus().is_none()
+                {
                     let under = State::surface_under(
                         ptr.current_location().as_global(),
                         &seat.active_output(),
@@ -3132,6 +3143,52 @@ impl State {
         .flatten()
     }
 
+    // Absolute devices and client warps bypass the relative motion handler.
+    // Consult the existing focus, not the proposed destination, for constraints.
+    fn allows_absolute_motion(
+        pointer: &PointerHandle<Self>,
+        under: Option<&(PointerFocusTarget, Point<f64, Logical>)>,
+        position: Point<f64, Logical>,
+    ) -> bool {
+        let Some(focus) = pointer.current_focus() else {
+            return true;
+        };
+        let Some(surface) = focus.wl_surface() else {
+            return true;
+        };
+        let mut ancestor = Some(surface.into_owned());
+        while let Some(owner) = ancestor {
+            let allowed = with_pointer_constraint(&owner, pointer, |constraint| {
+                let constraint = constraint.filter(|c| c.is_active())?;
+                match &*constraint {
+                    PointerConstraint::Locked(_) => Some(false),
+                    PointerConstraint::Confined(confined) => {
+                        Some(under.is_some_and(|(target, origin)| {
+                            let Some(dest) = target.wl_surface() else {
+                                return false;
+                            };
+                            let Some(offset) = crate::shell::CosmicSurface::surface_tree_offset(
+                                &owner,
+                                dest.as_ref(),
+                            ) else {
+                                return false;
+                            };
+                            let local = position - *origin + offset.to_f64();
+                            confined
+                                .region()
+                                .is_none_or(|region| region.contains(local.to_i32_floor()))
+                        }))
+                    }
+                }
+            });
+            if let Some(allowed) = allowed {
+                return allowed;
+            }
+            ancestor = smithay::wayland::compositor::get_parent(&owner);
+        }
+        true
+    }
+
     pub fn apply_cursor_hint(
         &mut self,
         surface: &WlSurface,
@@ -3187,21 +3244,16 @@ impl State {
         };
 
         if let Some((point, output)) = point_and_output {
-            // TODO: Replace with `wl_pointer.warp`
             let original_position = pointer.current_location();
             let serial = SERIAL_COUNTER.next_serial();
             let under = State::surface_under(point, &output, &self.common.shell.write())
                 .map(|(target, pos)| (target, pos.as_logical()));
+            if !Self::allows_absolute_motion(pointer, under.as_ref(), point.as_logical()) {
+                return;
+            }
             let time = InputTime::now();
-            pointer.relative_motion(
-                self,
-                under.clone(),
-                &RelativeMotionEvent {
-                    delta: (0., 0.).into(),
-                    delta_unaccel: (0., 0.).into(),
-                    time,
-                },
-            );
+            // Unlock warps must not generate relative motion. motion() also
+            // refreshes Smithay's pending focus for the new position.
             pointer.motion(
                 self,
                 under,
