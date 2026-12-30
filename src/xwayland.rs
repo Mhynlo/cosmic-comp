@@ -813,7 +813,20 @@ impl XwmHandler for State {
                 *context,
             );
         }
-        let fullscreen = window.is_fullscreen().then(|| seat.active_output());
+        let fullscreen = window.is_fullscreen().then(|| {
+            // A positioned fullscreen client may already cover its chosen output.
+            // Use Smithay's scaled geometry, not the legacy WM_NORMAL_HINTS coordinates.
+            if window.size_hints().is_some_and(|hints| hints.position.is_some()) {
+                let requested = window.geometry().as_global();
+                let mut matches = shell.outputs().filter(|o| o.geometry() == requested);
+                if let Some(output) = matches.next()
+                    && matches.next().is_none()
+                {
+                    return output.clone();
+                }
+            }
+            seat.active_output()
+        });
         let minimized = window.is_hidden();
         let maximized = window.is_maximized();
         if let Some(pending) = shell
